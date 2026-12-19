@@ -648,27 +648,29 @@ impl StringRangeStart {
     }
 }
 
-#[derive(Clone)]
-pub enum YamlString<Enc: Encoding> {
+#[derive(Clone, Copy)]
+pub enum YamlString<'i, Enc: Encoding> {
     Range(StringRange),
-    List(Vec<Enc::Unit>),
+    Slice(&'i [Enc::Unit]),
 }
 
-impl<Enc: Encoding> YamlString<Enc> {
+impl<'i, Enc: Encoding> YamlString<'i, Enc> {
     pub(crate) fn len(&self) -> usize {
         match self {
             YamlString::Range(range) => range.len(),
-            YamlString::List(list) => list.len(),
+            YamlString::Slice(slice) => slice.len(),
         }
     }
 }
 
-// Plain-scalar string builder. `whitespace_buf` is taken from the parser by
-// `string_builder()` and returned by `done()` for capacity reuse.
+// Plain-scalar string builder. `whitespace_buf` and `scratch_buf` are lent from
+// the parser by `string_builder()` and returned by `done()` for capacity reuse.
 pub(crate) struct StringBuilder<'i, Enc: Encoding> {
     input: &'i [Enc::Unit],
     whitespace_buf: Vec<Whitespace<Enc>>,
-    pub(crate) str: YamlString<Enc>,
+    scratch_buf: Vec<Enc::Unit>,
+    range: StringRange,
+    using_scratch: bool,
 }
 
 impl<'i, Enc: Encoding> StringBuilder<'i, Enc> {
@@ -676,32 +678,27 @@ impl<'i, Enc: Encoding> StringBuilder<'i, Enc> {
         self.drain_whitespace();
 
         assert!(self.input[pos.cast()] == unit);
-        match &mut self.str {
-            YamlString::Range(range) => {
-                if range.is_empty() {
-                    range.off = pos;
-                    range.end = pos;
-                }
-                debug_assert!(range.end == pos);
-                range.end = pos.add(1);
+        if self.using_scratch {
+            self.scratch_buf.push(unit);
+        } else {
+            if self.range.is_empty() {
+                self.range.off = pos;
+                self.range.end = pos;
             }
-            YamlString::List(list) => {
-                list.push(unit);
-            }
+            debug_assert!(self.range.end == pos);
+            self.range.end = pos.add(1);
         }
     }
 
     /// Appends the source from the unit `append_source` just took, exclusive, up to `end`.
     fn extend_source(&mut self, off: Pos, end: Pos) {
         debug_assert!(self.whitespace_buf.is_empty());
-        match &mut self.str {
-            YamlString::Range(range) => {
-                debug_assert!(range.end == off);
-                range.end = end;
-            }
-            YamlString::List(list) => {
-                list.extend_from_slice(&self.input[off.cast()..end.cast()]);
-            }
+        if self.using_scratch {
+            self.scratch_buf
+                .extend_from_slice(&self.input[off.cast()..end.cast()]);
+        } else {
+            debug_assert!(self.range.end == off);
+            self.range.end = end;
         }
     }
 
@@ -715,27 +712,26 @@ impl<'i, Enc: Encoding> StringBuilder<'i, Enc> {
             match ws {
                 Whitespace::Source { pos, unit } => {
                     assert!(input[pos.cast()] == *unit);
-                    match &mut self.str {
-                        YamlString::Range(range) => {
-                            if range.is_empty() {
-                                range.off = *pos;
-                                range.end = *pos;
-                            }
-                            debug_assert!(range.end == *pos);
-                            range.end = pos.add(1);
+                    if self.using_scratch {
+                        self.scratch_buf.push(*unit);
+                    } else {
+                        if self.range.is_empty() {
+                            self.range.off = *pos;
+                            self.range.end = *pos;
                         }
-                        YamlString::List(list) => list.push(*unit),
+                        debug_assert!(self.range.end == *pos);
+                        self.range.end = pos.add(1);
                     }
                 }
-                Whitespace::New(unit) => match &mut self.str {
-                    YamlString::Range(range) => {
-                        let mut list: Vec<Enc::Unit> = Vec::with_capacity(range.len() + 1);
-                        list.extend_from_slice(range.slice(input));
-                        list.push(*unit);
-                        self.str = YamlString::List(list);
+                Whitespace::New(unit) => {
+                    if !self.using_scratch {
+                        self.scratch_buf.clear();
+                        self.scratch_buf
+                            .extend_from_slice(self.range.slice(input));
+                        self.using_scratch = true;
                     }
-                    YamlString::List(list) => list.push(*unit),
-                },
+                    self.scratch_buf.push(*unit);
+                }
             }
         }
         let mut buf = buf;
@@ -773,30 +769,38 @@ impl<'i, Enc: Encoding> StringBuilder<'i, Enc> {
         let input = self.input;
         assert!(&input[off.cast()..end.cast()] == expected);
 
-        match &mut self.str {
-            YamlString::Range(range) => {
-                if range.is_empty() {
-                    range.off = off;
-                    range.end = off;
-                }
-                debug_assert!(range.end == off);
-                range.end = end;
+        if self.using_scratch {
+            self.scratch_buf
+                .extend_from_slice(&input[off.cast()..end.cast()]);
+        } else {
+            if self.range.is_empty() {
+                self.range.off = off;
+                self.range.end = off;
             }
-            YamlString::List(list) => {
-                list.extend_from_slice(&input[off.cast()..end.cast()]);
-            }
+            debug_assert!(self.range.end == off);
+            self.range.end = end;
         }
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.str.len()
+        if self.using_scratch {
+            self.scratch_buf.len()
+        } else {
+            self.range.len()
+        }
     }
 
-    /// Returns the built string and hands the whitespace buffer back to the parser.
-    pub(crate) fn done(mut self, parser: &mut Parser<'i, Enc>) -> YamlString<Enc> {
+    /// Returns the built string and hands the lent buffers back to the parser.
+    pub(crate) fn done(mut self, parser: &mut Parser<'i, Enc>) -> YamlString<'i, Enc> {
         self.whitespace_buf.clear();
         parser.whitespace_buf = core::mem::take(&mut self.whitespace_buf);
-        self.str
+        if self.using_scratch {
+            parser.finish_scratch(self.scratch_buf)
+        } else {
+            self.scratch_buf.clear();
+            parser.scratch_buf = self.scratch_buf;
+            YamlString::Range(self.range)
+        }
     }
 }
 
@@ -816,7 +820,7 @@ pub(crate) struct ScalarResolverCtx<'i, Enc: Encoding> {
     pub(crate) str_builder: StringBuilder<'i, Enc>,
 
     pub(crate) resolved: bool,
-    pub(crate) scalar: Option<NodeScalar<Enc>>,
+    pub(crate) scalar: Option<NodeScalar<'i, Enc>>,
     pub(crate) tag: NodeTag,
 
     pub(crate) resolved_scalar_len: usize,
@@ -828,7 +832,7 @@ pub(crate) struct ScalarResolverCtx<'i, Enc: Encoding> {
 }
 
 impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
-    pub(crate) fn done(self, parser: &mut Parser<'i, Enc>) -> Token<Enc> {
+    pub(crate) fn done(self, parser: &mut Parser<'i, Enc>) -> Token<'i, Enc> {
         let multiline = self.multiline;
         let start = self.start;
         let line_indent = self.line_indent;
@@ -836,12 +840,11 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
         let resolved_scalar_len = self.resolved_scalar_len;
         let scalar_opt = self.scalar;
 
-        let scalar: TokenScalar<Enc> = 'scalar: {
+        let scalar: TokenScalar<'i, Enc> = 'scalar: {
             let scalar_str = self.str_builder.done(parser);
 
             if let Some(scalar) = scalar_opt {
                 if scalar_str.len() == resolved_scalar_len {
-                    drop(scalar_str);
                     break 'scalar TokenScalar {
                         style: ScalarStyle::Plain { multiline },
                         data: scalar,
@@ -918,7 +921,7 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
 
     pub(crate) fn resolve(
         &mut self,
-        scalar: NodeScalar<Enc>,
+        scalar: NodeScalar<'i, Enc>,
         off: Pos,
         text: impl AsRef<[Enc::Unit]>,
     ) {
@@ -1260,7 +1263,7 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
         }
 
         let lexed = parser.slice(start, end);
-        let mut scalar: NodeScalar<Enc> = 'scalar: {
+        let mut scalar: NodeScalar<'i, Enc> = 'scalar: {
             if x || o || hex {
                 let unsigned = match parse_unsigned_radix0::<Enc>(lexed) {
                     Ok(v) => v,
@@ -1405,30 +1408,27 @@ impl NodeTag {
     }
 }
 
-#[derive(Clone)]
-pub enum NodeScalar<Enc: Encoding> {
+#[derive(Clone, Copy)]
+pub enum NodeScalar<'i, Enc: Encoding> {
     Null,
     Boolean(bool),
     Number(f64),
-    String(YamlString<Enc>),
+    String(YamlString<'i, Enc>),
 }
 
-impl<Enc: Encoding> NodeScalar<Enc> {
-    pub(crate) fn to_expr(&self, pos: Pos, input: &[Enc::Unit], bump: &bun_alloc::Arena) -> Expr {
+impl<'i, Enc: Encoding> NodeScalar<'i, Enc> {
+    pub(crate) fn to_expr(&self, pos: Pos, input: &'i [Enc::Unit], _bump: &bun_alloc::Arena) -> Expr {
         match self {
             NodeScalar::Null => Expr::init(E::Null {}, pos.loc()),
             NodeScalar::Boolean(value) => Expr::init(E::Boolean { value: *value }, pos.loc()),
             NodeScalar::Number(value) => Expr::init(E::Number::new(*value), pos.loc()),
             NodeScalar::String(value) => {
-                // LIFETIME: `YamlString::List` is a global-alloc `Vec` that is
-                // dropped with the local `scalar` immediately after this
-                // returns — the resulting `EString.data` would dangle. Dupe
-                // the list bytes into the bump arena; `.range` already borrows
-                // `input` (source text) which outlives the Expr → JS
-                // conversion.
-                let s: &[Enc::Unit] = match value {
+                // `YamlString::Range` borrows `input` (source text) and
+                // `YamlString::Slice` already lives in the bump arena; both
+                // outlive the Expr → JS conversion.
+                let s: &'i [Enc::Unit] = match *value {
                     YamlString::Range(range) => range.slice(input),
-                    YamlString::List(list) => bump.alloc_slice_copy(list.as_slice()),
+                    YamlString::Slice(slice) => slice,
                 };
                 Expr::init(E::String::init(Enc::key_bytes(s)), pos.loc())
             }
@@ -1517,18 +1517,16 @@ pub struct TokenInit {
     pub(crate) line: Line,
 }
 
-// `Clone` deep-copies the `Vec` inside `YamlString::List`, which is fine for
-// the read-only uses here.
-#[derive(Clone)]
-pub struct Token<Enc: Encoding> {
+#[derive(Clone, Copy)]
+pub struct Token<'i, Enc: Encoding> {
     pub(crate) start: Pos,
     pub(crate) indent: Indent,
     pub(crate) line: Line,
-    pub(crate) data: TokenData<Enc>,
+    pub(crate) data: TokenData<'i, Enc>,
 }
 
-#[derive(Clone)]
-pub enum TokenData<Enc: Encoding> {
+#[derive(Clone, Copy)]
+pub enum TokenData<'i, Enc: Encoding> {
     Eof,
     /// `-`
     SequenceEntry,
@@ -1562,12 +1560,12 @@ pub enum TokenData<Enc: Encoding> {
     DocumentEnd,
     /// might be single or double quoted, or unquoted.
     /// might be a literal or folded literal ('|' or '>')
-    Scalar(TokenScalar<Enc>),
+    Scalar(TokenScalar<'i, Enc>),
 }
 
-#[derive(Clone)]
-pub struct TokenScalar<Enc: Encoding> {
-    pub(crate) data: NodeScalar<Enc>,
+#[derive(Clone, Copy)]
+pub struct TokenScalar<'i, Enc: Encoding> {
+    pub(crate) data: NodeScalar<'i, Enc>,
     pub(crate) style: ScalarStyle,
 }
 
@@ -1612,14 +1610,15 @@ pub struct TagInit {
     pub(crate) tag: NodeTag,
 }
 
-pub(crate) struct ScalarInit<Enc: Encoding> {
+#[derive(Clone, Copy)]
+pub(crate) struct ScalarInit<'i, Enc: Encoding> {
     pub(crate) start: Pos,
     pub(crate) indent: Indent,
     pub(crate) line: Line,
-    pub(crate) resolved: TokenScalar<Enc>,
+    pub(crate) resolved: TokenScalar<'i, Enc>,
 }
 
-impl<Enc: Encoding> Token<Enc> {
+impl<'i, Enc: Encoding> Token<'i, Enc> {
     pub(crate) fn eof(init: TokenInit) -> Self {
         Self {
             start: init.start,
@@ -1748,7 +1747,7 @@ impl<Enc: Encoding> Token<Enc> {
             data: TokenData::DocumentEnd,
         }
     }
-    pub(crate) fn scalar(init: ScalarInit<Enc>) -> Self {
+    pub(crate) fn scalar(init: ScalarInit<'i, Enc>) -> Self {
         Self {
             start: init.start,
             indent: init.indent,
@@ -1949,7 +1948,7 @@ pub struct Parser<'i, Enc: Encoding> {
     /// construct or a sibling block entry. Reset on newline().
     pub(crate) tab_after_indent: bool,
     pub(crate) line: Line,
-    pub(crate) token: Token<Enc>,
+    pub(crate) token: Token<'i, Enc>,
 
     /// Growable buffers use the global
     /// allocator (and `Drop`); the arena is threaded for the few places that
@@ -1976,6 +1975,9 @@ pub struct Parser<'i, Enc: Encoding> {
 
     /// Backing storage lent to `StringBuilder`; empty while a builder is live.
     pub(crate) whitespace_buf: Vec<Whitespace<Enc>>,
+    /// Reusable scratch buffer for decoded quoted/block/multiline scalars;
+    /// finalized into `self.bump` so scalar tokens never heap-allocate per token.
+    pub(crate) scratch_buf: Vec<Enc::Unit>,
 
     pub(crate) stack_check: StackCheck,
     /// Since the innermost `PendingAnchor` was scanned; an alias counts as its target's stack.
@@ -2026,6 +2028,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
             has_cyclic_alias: false,
             tag_handles: StringHashMap::default(),
             whitespace_buf: Vec::new(),
+            scratch_buf: Vec::new(),
             stack_check: StackCheck::init(),
             least_stack_left: usize::MAX,
             merge_props_budget: MappingProps::MAX_MERGED_PROPERTIES,
@@ -2325,7 +2328,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         // re-scan tokenizes `:b` as ns-plain-first per [126], same as the
         // first scan above. The FlowKey wrap is only for the content parse so
         // a JSON-style key early-returns at the trailing `:`.
-        let mut scanned_tag: Option<Token<Enc>> = None;
+        let mut scanned_tag: Option<Token<'i, Enc>> = None;
         let mut scanned_anchor: Option<PendingAnchor> = None;
         loop {
             match self.token.data {
@@ -2333,7 +2336,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     scanned_anchor = Some(self.pending_anchor(name, self.stack_check.remaining()));
                 }
                 TokenData::Tag(_) if scanned_tag.is_none() => {
-                    scanned_tag = Some(self.token.clone());
+                    scanned_tag = Some(self.token);
                 }
                 _ => break,
             }
@@ -2882,7 +2885,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
 
 pub(crate) struct MappingProps {
     list: G::PropertyList,
-    merge_index: bun_collections::HashMap<u64, Vec<u32>>,
+    merge_index: Option<Box<bun_collections::HashMap<u64, Vec<u32>>>>,
     merge_indexed: usize,
 }
 
@@ -2892,7 +2895,7 @@ impl MappingProps {
     pub(crate) fn init() -> Self {
         Self {
             list: bun_alloc::AstAlloc::vec(),
-            merge_index: bun_collections::HashMap::default(),
+            merge_index: None,
             merge_indexed: 0,
         }
     }
@@ -2904,25 +2907,27 @@ impl MappingProps {
         self.list.push(prop);
     }
 
+    #[cold]
     pub(crate) fn merge(
         &mut self,
         merge_props: &[G::Property],
         budget: &mut usize,
     ) -> Result<(), AllocError> {
         self.list.reserve(merge_props.len().min(*budget));
+        let merge_index = self.merge_index.get_or_insert_with(Default::default);
 
         while self.merge_indexed < self.list.len() {
             let idx = self.merge_indexed;
             let key = self.list[idx].key.as_ref().unwrap();
             let hash = yaml_merge_key_expr_hash(key);
-            self.merge_index.entry(hash).or_default().push(idx as u32);
+            merge_index.entry(hash).or_default().push(idx as u32);
             self.merge_indexed += 1;
         }
 
         'next_merge_prop: for merge_prop in merge_props.iter().rev() {
             let merge_key = merge_prop.key.as_ref().unwrap();
             let merge_hash = yaml_merge_key_expr_hash(merge_key);
-            if let Some(candidates) = self.merge_index.get(&merge_hash) {
+            if let Some(candidates) = merge_index.get(&merge_hash) {
                 for existing_idx in candidates.iter() {
                     let existing_key = self.list[*existing_idx as usize].key.as_ref().unwrap();
                     if yaml_merge_key_expr_eql(existing_key, merge_key) {
@@ -2932,7 +2937,7 @@ impl MappingProps {
             }
             *budget = budget.checked_sub(1).ok_or(AllocError)?;
             self.list.push(*merge_prop);
-            self.merge_index
+            merge_index
                 .entry(merge_hash)
                 .or_default()
                 .push((self.list.len() - 1) as u32);
@@ -2942,7 +2947,9 @@ impl MappingProps {
     }
 
     pub(crate) fn move_list(&mut self) -> G::PropertyList {
-        self.merge_index.clear();
+        if let Some(idx) = &mut self.merge_index {
+            idx.clear();
+        }
         self.merge_indexed = 0;
         core::mem::replace(&mut self.list, bun_alloc::AstAlloc::vec())
     }
@@ -3193,17 +3200,17 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
 // NodeProperties
 // ───────────────────────────────────────────────────────────────────────────
 
-struct NodeProperties<Enc: Encoding> {
+struct NodeProperties<'i, Enc: Encoding> {
     // c-ns-properties
     pub(crate) has_anchor: Option<PendingAnchor>,
-    pub(crate) has_tag: Option<Token<Enc>>,
+    pub(crate) has_tag: Option<Token<'i, Enc>>,
 
     // when properties for mapping and first key are right next to eachother
     pub(crate) has_mapping_anchor: Option<PendingAnchor>,
-    pub(crate) has_mapping_tag: Option<Token<Enc>>,
+    pub(crate) has_mapping_tag: Option<Token<'i, Enc>>,
 }
 
-impl<Enc: Encoding> Default for NodeProperties<Enc> {
+impl<'i, Enc: Encoding> Default for NodeProperties<'i, Enc> {
     fn default() -> Self {
         Self {
             has_anchor: None,
@@ -3219,7 +3226,7 @@ pub(crate) struct ImplicitKeyAnchors {
     mapping_anchor: Option<PendingAnchor>,
 }
 
-impl<Enc: Encoding> NodeProperties<Enc> {
+impl<'i, Enc: Encoding> NodeProperties<'i, Enc> {
     pub(crate) fn has_anchor_or_tag(&self) -> bool {
         self.has_anchor.is_some() || self.has_tag.is_some()
     }
@@ -3301,12 +3308,12 @@ impl<Enc: Encoding> NodeProperties<Enc> {
         })
     }
 
-    pub(crate) fn set_tag(&mut self, tag_token: Token<Enc>) -> Result<(), ParseError> {
+    pub(crate) fn set_tag(&mut self, tag_token: Token<'i, Enc>) -> Result<(), ParseError> {
         if let Some(previous_tag) = &self.has_tag {
             if previous_tag.line == tag_token.line {
                 return Err(ParseError::MultipleTags);
             }
-            self.has_mapping_tag = Some(previous_tag.clone());
+            self.has_mapping_tag = Some(*previous_tag);
         }
         self.has_tag = Some(tag_token);
         Ok(())
@@ -3337,18 +3344,18 @@ impl<Enc: Encoding> NodeProperties<Enc> {
 // ParseNodeOptions
 // ───────────────────────────────────────────────────────────────────────────
 
-struct ParseNodeOptions<Enc: Encoding> {
+struct ParseNodeOptions<'i, Enc: Encoding> {
     pub(crate) current_mapping_indent: Option<Indent>,
     pub(crate) explicit_mapping_key: bool,
     /// [139] ns-flow-seq-entry may be a [150] ns-flow-pair, so a JSON-style
     /// node followed by an adjacent `:` is a key. Set by parse_flow_sequence;
     /// flow-mapping values are plain ns-flow-node and must not become a pair.
     pub(crate) flow_pair_allowed: bool,
-    pub(crate) scanned_tag: Option<Token<Enc>>,
+    pub(crate) scanned_tag: Option<Token<'i, Enc>>,
     pub(crate) scanned_anchor: Option<PendingAnchor>,
 }
 
-impl<Enc: Encoding> Default for ParseNodeOptions<Enc> {
+impl<'i, Enc: Encoding> Default for ParseNodeOptions<'i, Enc> {
     fn default() -> Self {
         Self {
             current_mapping_indent: None,
@@ -3435,7 +3442,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         indicator_start: Pos,
         kind: BlockIndentedKind,
     ) -> Result<Expr, ParseError> {
-        let mut value_tag: Option<Token<Enc>> = None;
+        let mut value_tag: Option<Token<'i, Enc>> = None;
         let mut value_anchor: Option<PendingAnchor> = None;
 
         // The [196] indent dispatch below is block-semantics; in flow context
@@ -3502,7 +3509,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     value_anchor = Some(self.pending_anchor(name, self.stack_check.remaining()));
                 }
                 TokenData::Tag(_) if value_tag.is_none() => {
-                    value_tag = Some(self.token.clone());
+                    value_tag = Some(self.token);
                 }
                 // [185] a compact construct on the indicator's line must be at
                 // indent ≥ n+1 via s-indent (spaces only); tab separation
@@ -3567,7 +3574,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
     /// content for this position.
     fn props_to_e_node(
         &mut self,
-        tag: &Option<Token<Enc>>,
+        tag: &Option<Token<'i, Enc>>,
         anchor: Option<PendingAnchor>,
         loc: Loc,
     ) -> Expr {
@@ -3653,7 +3660,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
     }
 
     /// Walkers of the tree recurse through aliases, so an alias is charged its target's stack.
-    fn parse_node(&mut self, opts: ParseNodeOptions<Enc>) -> Result<Expr, ParseError> {
+    fn parse_node(&mut self, opts: ParseNodeOptions<'i, Enc>) -> Result<Expr, ParseError> {
         let stack_left = self.stack_check.remaining();
         if stack_left == 0 {
             return Err(ParseError::StackOverflow);
@@ -3690,7 +3697,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
 
                 TokenData::Tag(tag) => {
                     let tag = *tag;
-                    node_props.set_tag(self.token.clone())?;
+                    node_props.set_tag(self.token)?;
                     self.scan(ScanOptions {
                         tag,
                         ..Default::default()
@@ -4227,14 +4234,36 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         }
     }
 
+    #[inline]
+    fn take_scratch(&mut self) -> Vec<Enc::Unit> {
+        let mut buf = core::mem::take(&mut self.scratch_buf);
+        buf.clear();
+        buf
+    }
+
+    #[inline]
+    fn finish_scratch(&mut self, mut text: Vec<Enc::Unit>) -> YamlString<'i, Enc> {
+        let slice: &'i [Enc::Unit] = if text.is_empty() {
+            &[]
+        } else {
+            self.bump.alloc_slice_copy(text.as_slice())
+        };
+        text.clear();
+        self.scratch_buf = text;
+        YamlString::Slice(slice)
+    }
+
     fn string_builder(&mut self) -> StringBuilder<'i, Enc> {
+        let scratch_buf = self.take_scratch();
         StringBuilder {
             input: self.input,
             whitespace_buf: core::mem::take(&mut self.whitespace_buf),
-            str: YamlString::Range(StringRange {
+            scratch_buf,
+            range: StringRange {
                 off: Pos::ZERO,
                 end: Pos::ZERO,
-            }),
+            },
+            using_scratch: false,
         }
     }
 
@@ -4243,7 +4272,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
     // This is the largest function in the file: a labeled-switch state machine
     // with an inner `ScalarResolverCtx`.
 
-    fn scan_plain_scalar(&mut self, opts: ScanOptions) -> Result<Token<Enc>, ParseError> {
+    fn scan_plain_scalar(&mut self, opts: ScanOptions) -> Result<Token<'i, Enc>, ParseError> {
         let mut ctx = ScalarResolverCtx::<Enc> {
             str_builder: self.string_builder(),
             resolved: false,
@@ -4720,7 +4749,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         style: BlockStyle,
         start: Pos,
         line: Line,
-    ) -> Result<Token<Enc>, ParseError> {
+    ) -> Result<Token<'i, Enc>, ParseError> {
         struct LiteralScalarCtx<Enc: Encoding> {
             chomp: Chomp,
             leading_newlines: usize,
@@ -4740,7 +4769,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         }
 
         impl<Enc: Encoding> LiteralScalarCtx<Enc> {
-            fn done(mut self) -> Token<Enc> {
+            fn done<'i>(mut self, parser: &mut Parser<'i, Enc>) -> Token<'i, Enc> {
                 // [165] b-chomped-last(CLIP|KEEP) ::= b-as-line-feed | <end-of-input>
                 // When the last content line ends at EOF without a break, treat
                 // the EOF as an implicit final break so Clip and Keep agree.
@@ -4765,12 +4794,13 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     }
                 }
 
+                let str_val = parser.finish_scratch(self.text);
                 Token::scalar(ScalarInit {
                     start: self.start,
                     indent: self.content_indent,
                     line: self.line,
                     resolved: TokenScalar {
-                        data: NodeScalar::String(YamlString::List(self.text)),
+                        data: NodeScalar::String(str_val),
                         style: ScalarStyle::Block,
                     },
                 })
@@ -4834,7 +4864,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
 
         let mut ctx = LiteralScalarCtx::<Enc> {
             chomp,
-            text: Vec::new(),
+            text: self.take_scratch(),
             style,
             start,
             line,
@@ -4865,7 +4895,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     if explicit_indent.is_none() {
                         ctx.content_indent = self.line_indent;
                     }
-                    return Ok(ctx.done());
+                    return Ok(ctx.done(self));
                 }
                 0x0D => {
                     if Enc::wide(self.peek(1)) == 0x0A {
@@ -4950,7 +4980,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     if !self.is_eof() {
                         return Err(ParseError::UnexpectedCharacter);
                     }
-                    return Ok(ctx.done());
+                    return Ok(ctx.done(self));
                 }
                 0x0D => {
                     if Enc::wide(self.peek(1)) == 0x0A {
@@ -5024,10 +5054,10 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         && self.remain_starts_with(Enc::literal(b"---"))
                         && self.is_any_or_eof_at(Enc::literal(b" \t\n\r"), 3)
                     {
-                        return Ok(ctx.done());
+                        return Ok(ctx.done(self));
                     }
                     if self.line_indent.is_less_than(min_indent) {
-                        return Ok(ctx.done());
+                        return Ok(ctx.done(self));
                     }
                     ctx.append(Enc::ch(b'-'))?;
                     self.inc(1);
@@ -5040,10 +5070,10 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         && self.remain_starts_with(Enc::literal(b"..."))
                         && self.is_any_or_eof_at(Enc::literal(b" \t\n\r"), 3)
                     {
-                        return Ok(ctx.done());
+                        return Ok(ctx.done(self));
                     }
                     if self.line_indent.is_less_than(min_indent) {
-                        return Ok(ctx.done());
+                        return Ok(ctx.done(self));
                     }
                     ctx.append(Enc::ch(b'.'))?;
                     self.inc(1);
@@ -5052,7 +5082,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 }
                 c => {
                     if self.line_indent.is_less_than(min_indent) {
-                        return Ok(ctx.done());
+                        return Ok(ctx.done(self));
                     }
                     let unit = self.next();
                     let _ = c;
@@ -5072,7 +5102,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         }
     }
 
-    fn scan_literal_scalar(&mut self) -> Result<Token<Enc>, ParseError> {
+    fn scan_literal_scalar(&mut self) -> Result<Token<'i, Enc>, ParseError> {
         let start = self.pos;
         let line = self.line;
 
@@ -5089,7 +5119,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         result
     }
 
-    fn scan_folded_scalar(&mut self) -> Result<Token<Enc>, ParseError> {
+    fn scan_folded_scalar(&mut self) -> Result<Token<'i, Enc>, ParseError> {
         let start = self.pos;
         let line = self.line;
 
@@ -5104,12 +5134,12 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         )
     }
 
-    fn scan_single_quoted_scalar(&mut self) -> Result<Token<Enc>, ParseError> {
+    fn scan_single_quoted_scalar(&mut self) -> Result<Token<'i, Enc>, ParseError> {
         let start = self.pos;
         let scalar_line = self.line;
         let scalar_indent = self.line_indent;
 
-        let mut text: Vec<Enc::Unit> = Vec::new();
+        let mut text = self.take_scratch();
 
         // labeled-switch loop
         loop {
@@ -5168,13 +5198,14 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         self.inc(1);
                         continue;
                     }
+                    let str_val = self.finish_scratch(text);
                     return Ok(Token::scalar(ScalarInit {
                         start,
                         indent: scalar_indent,
                         line: scalar_line,
                         resolved: TokenScalar {
                             style: ScalarStyle::Quoted,
-                            data: NodeScalar::String(YamlString::List(text)),
+                            data: NodeScalar::String(str_val),
                         },
                     }));
                 }
@@ -5191,11 +5222,11 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         }
     }
 
-    fn scan_double_quoted_scalar(&mut self) -> Result<Token<Enc>, ParseError> {
+    fn scan_double_quoted_scalar(&mut self) -> Result<Token<'i, Enc>, ParseError> {
         let start = self.pos;
         let scalar_line = self.line;
         let scalar_indent = self.line_indent;
-        let mut text: Vec<Enc::Unit> = Vec::new();
+        let mut text = self.take_scratch();
 
         // labeled-switch loop
         loop {
@@ -5249,13 +5280,14 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 }
                 0x22 /* '"' */ => {
                     self.inc(1);
+                    let str_val = self.finish_scratch(text);
                     return Ok(Token::scalar(ScalarInit {
                         start,
                         indent: scalar_indent,
                         line: scalar_line,
                         resolved: TokenScalar {
                             style: ScalarStyle::Quoted,
-                            data: NodeScalar::String(YamlString::List(text)),
+                            data: NodeScalar::String(str_val),
                         },
                     }));
                 }
@@ -5381,7 +5413,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
 
 impl<'i, Enc: Encoding> Parser<'i, Enc> {
     // c-ns-tag-property
-    fn scan_tag_property(&mut self) -> Result<Token<Enc>, ParseError> {
+    fn scan_tag_property(&mut self) -> Result<Token<'i, Enc>, ParseError> {
         let start = self.pos;
 
         // already at '!'
@@ -5538,7 +5570,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
 
         // labeled-switch loop with `inline` whitespace dispatch.
         // We loop on `Enc::wide(self.next())` and break with the resulting token.
-        let token: Token<Enc> = 'next: loop {
+        let token: Token<'i, Enc> = 'next: loop {
             let c = Enc::wide(self.next());
             match c {
                 0 => {
