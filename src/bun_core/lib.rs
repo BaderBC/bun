@@ -927,46 +927,83 @@ pub(crate) mod strings_impl {
         text.into()
     }
 
-    /// Defers to libc `strncasecmp`/`_strnicmp` for the
-    /// hot path (CSS parser, HTTP header matching). A `b` shorter than `a` is
-    /// rejected instead of read past.
-    #[inline]
-    pub fn eql_case_insensitive_ascii(a: &[u8], b: &[u8], check_len: bool) -> bool {
-        if check_len {
-            if a.len() != b.len() {
+    /// Returns true if two 8-byte words are ASCII case-insensitively equal.
+    #[inline(always)]
+    fn eq_ascii_case_word(wa: u64, wb: u64) -> bool {
+        let diff = wa ^ wb;
+        if diff == 0 {
+            return true;
+        }
+        if (diff & !0x2020_2020_2020_2020u64) != 0 {
+            return false;
+        }
+        // Every differing byte has diff_byte == 0x20; shifting left 2 sets
+        // bit 7 iff that byte differed. Non-ASCII bytes (bit 7 set in `wa`)
+        // must never match case-insensitively.
+        let diff_mask = diff << 2;
+        if (wa & diff_mask) != 0 {
+            return false;
+        }
+        // For 7-bit bytes `lo = (wa | 0x20) & 0x7F`, bit 7 of `is_alpha_hi`
+        // is set iff `lo in b'a'..=b'z'` (no inter-lane carry: max 0x7F+0x1F=0x9E).
+        let lo = (wa | 0x2020_2020_2020_2020u64) & 0x7F7F_7F7F_7F7F_7F7Fu64;
+        let ge_a = lo.wrapping_add(0x1F1F_1F1F_1F1F_1F1Fu64);
+        let le_z = !lo.wrapping_add(0x0505_0505_0505_0505u64);
+        let is_alpha_hi = ge_a & le_z & 0x8080_8080_8080_8080u64;
+        (diff_mask & !is_alpha_hi) == 0
+    }
+
+    fn eql_case_insensitive_ascii_long(a: &[u8], b: &[u8]) -> bool {
+        debug_assert!(a.len() == b.len() && a.len() >= 8);
+        let len = a.len();
+        let mut i = 0usize;
+        while i + 8 <= len {
+            let wa = u64::from_ne_bytes(a[i..i + 8].try_into().unwrap());
+            let wb = u64::from_ne_bytes(b[i..i + 8].try_into().unwrap());
+            if !eq_ascii_case_word(wa, wb) {
                 return false;
             }
-            if a.is_empty() {
+            i += 8;
+        }
+        if i < len {
+            // Overlap final 8-byte word instead of a scalar tail loop (len >= 8).
+            let off = len - 8;
+            let wa = u64::from_ne_bytes(a[off..len].try_into().unwrap());
+            let wb = u64::from_ne_bytes(b[off..len].try_into().unwrap());
+            if !eq_ascii_case_word(wa, wb) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// ASCII case-insensitive equality (`a` vs prefix of `b`, or exact length
+    /// when `check_len` is true). Short strings (< 8 bytes) inline via
+    /// `eq_ignore_ascii_case` so literal comparisons constant-fold; longer
+    /// slices use 8-byte SWAR without libc `strncasecmp` call/locale overhead.
+    /// A `b` shorter than `a` is rejected instead of read past.
+    #[inline]
+    pub fn eql_case_insensitive_ascii(a: &[u8], b: &[u8], check_len: bool) -> bool {
+        let len = a.len();
+        if check_len {
+            if len != b.len() {
+                return false;
+            }
+            if len == 0 {
                 return true;
             }
-        } else if b.len() < a.len() {
+        } else if b.len() < len {
             return false;
         }
 
         debug_assert!(!b.is_empty());
         debug_assert!(!a.is_empty());
 
-        // Miri has no shim for either libc call, and `bun_url`'s unit tests reach this.
-        #[cfg(miri)]
-        {
-            a.eq_ignore_ascii_case(&b[..a.len()])
-        }
-        // SAFETY: a.len() <= b.len() here; strncasecmp reads at most a.len() bytes from each.
-        #[cfg(all(not(miri), not(windows)))]
-        unsafe {
-            libc::strncasecmp(a.as_ptr().cast(), b.as_ptr().cast(), a.len()) == 0
-        }
-        // Windows MSVC libc has no `strncasecmp`; `_strnicmp` is the equivalent.
-        #[cfg(all(not(miri), windows))]
-        unsafe {
-            unsafe extern "C" {
-                fn _strnicmp(
-                    a: *const core::ffi::c_char,
-                    b: *const core::ffi::c_char,
-                    n: usize,
-                ) -> core::ffi::c_int;
-            }
-            _strnicmp(a.as_ptr().cast(), b.as_ptr().cast(), a.len()) == 0
+        let b = &b[..len];
+        if len < 8 {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            eql_case_insensitive_ascii_long(a, b)
         }
     }
     /// Naive O(n·m) windowed
@@ -2391,5 +2428,77 @@ pub fn return_address() -> usize {
         // No frame-pointer asm! mapping for this arch; capture_current treats 0
         // as "no trim".
         0
+    }
+}
+
+#[cfg(test)]
+mod eql_case_insensitive_ascii_tests {
+    use crate::strings_impl::eql_case_insensitive_ascii;
+
+    #[test]
+    fn exhaustive_byte_pairs_all_lanes() {
+        // Verify every (x, y) byte pair in both short (<8) and SWAR (>=8) paths,
+        // across all 8 lanes of a word plus overlapping tail offsets.
+        let mut a = [b'a'; 16];
+        let mut b = [b'A'; 16];
+        for x in 0u8..=255 {
+            for y in 0u8..=255 {
+                let expected = x.eq_ignore_ascii_case(&y);
+                assert_eq!(eql_case_insensitive_ascii(&[x], &[y], true), expected);
+                for lane in [0, 3, 7, 8, 12, 15] {
+                    a[lane] = x;
+                    b[lane] = y;
+                    let len = if lane < 8 { 8 } else { 13.max(lane + 1) };
+                    assert_eq!(
+                        eql_case_insensitive_ascii(&a[..len], &b[..len], true),
+                        expected,
+                        "mismatch for ({x:#04x}, {y:#04x}) at lane {lane} len {len}"
+                    );
+                    a[lane] = b'a';
+                    b[lane] = b'A';
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lengths_prefixes_and_mismatches() {
+        assert!(eql_case_insensitive_ascii(b"", b"", true));
+        assert!(!eql_case_insensitive_ascii(b"", b"x", true));
+        assert!(!eql_case_insensitive_ascii(b"abc", b"ab", false));
+        assert!(eql_case_insensitive_ascii(
+            b"Content-Type",
+            b"content-type: text/html",
+            false
+        ));
+        assert!(!eql_case_insensitive_ascii(
+            b"Content-Type",
+            b"content-type: text/html",
+            true
+        ));
+
+        for len in 1..=65 {
+            let lower: Vec<u8> = (0..len).map(|i| b'a' + (i % 26) as u8).collect();
+            let upper: Vec<u8> = lower.iter().map(u8::to_ascii_uppercase).collect();
+            assert!(eql_case_insensitive_ascii(&lower, &upper, true));
+            assert!(eql_case_insensitive_ascii(&upper, &lower, true));
+
+            // Flip a single byte at every position to a non-matching byte (including +/- 0x20
+            // on non-alpha bytes like '@'/'`' and '['/'{').
+            for pos in 0..len {
+                let mut bad = upper.clone();
+                bad[pos] = b'@';
+                let mut other = lower.clone();
+                other[pos] = b'`';
+                assert!(!eql_case_insensitive_ascii(&other, &bad, true));
+                other[pos] = b'[';
+                bad[pos] = b'{';
+                assert!(!eql_case_insensitive_ascii(&other, &bad, true));
+                // High-bit bytes differing only by 0x20 must never match.
+                other[pos] = 0xC1;
+                bad[pos] = 0xE1;
+                assert!(!eql_case_insensitive_ascii(&other, &bad, true));
+            }
+        }
     }
 }
