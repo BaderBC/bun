@@ -97,28 +97,37 @@ impl<'bump> DeclarationBlock<'bump> {
             }
         }
 
-        handle(
-            &mut self.important_declarations,
-            context,
-            important_handler,
-            true,
-        );
-        handle(&mut self.declarations, context, handler, false);
+        if !self.important_declarations.is_empty() {
+            important_handler.decls.reserve(self.important_declarations.len());
+            handle(
+                &mut self.important_declarations,
+                context,
+                important_handler,
+                true,
+            );
+            context.is_important = true;
+            important_handler.finalize(context);
+            self.important_declarations =
+                core::mem::replace(&mut important_handler.decls, DeclarationList::new_in(bump));
+        }
 
-        handler.finalize(context);
-        // A flush stages rules too.
-        context.is_important = true;
-        important_handler.finalize(context);
-        // The old bumpalo Vecs drop implicitly on overwrite (arena reclaims
-        // on reset).
-        self.important_declarations =
-            core::mem::replace(&mut important_handler.decls, DeclarationList::new_in(bump));
-        self.declarations = core::mem::replace(&mut handler.decls, DeclarationList::new_in(bump));
+        if !self.declarations.is_empty() {
+            handler.decls.reserve(self.declarations.len());
+            handle(&mut self.declarations, context, handler, false);
+            context.is_important = false;
+            handler.finalize(context);
+            self.declarations = core::mem::replace(&mut handler.decls, DeclarationList::new_in(bump));
+        }
+
         context.stage_supports_rules(self);
-        handler.fallback.remove_overridden(&mut self.declarations);
-        important_handler
-            .fallback
-            .remove_overridden(&mut self.important_declarations);
+        if !self.declarations.is_empty() {
+            handler.fallback.remove_overridden(&mut self.declarations);
+        }
+        if !self.important_declarations.is_empty() {
+            important_handler
+                .fallback
+                .remove_overridden(&mut self.important_declarations);
+        }
     }
 }
 
@@ -388,6 +397,233 @@ pub struct DeclarationHandler<'bump> {
     pub fallback: FallbackHandler,
     pub(crate) direction: Option<Direction>,
     pub(crate) decls: DeclarationList<'bump>,
+    /// Bitmask of handlers touched since the last `finalize()`, so `finalize()`
+    /// skips untouched handlers instead of calling all 15 on every CSS rule.
+    dirty_handlers: u16,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HandlerKind {
+    None = 0,
+    Background = 1,
+    Border = 2,
+    Flex = 3,
+    Align = 4,
+    Size = 5,
+    Margin = 6,
+    Padding = 7,
+    ScrollMargin = 8,
+    Transition = 9,
+    Font = 10,
+    Inset = 11,
+    Transform = 12,
+    BoxShadow = 13,
+    ColorScheme = 14,
+    Fallback = 15,
+}
+
+/// Maps a logical `PropertyIdTag` directly to the sole handler that owns it,
+/// avoiding a 15-handler linear scan on every CSS declaration.
+#[inline]
+const fn handler_for_tag(tag: crate::properties::PropertyIdTag) -> HandlerKind {
+    use crate::properties::PropertyIdTag as T;
+    match tag {
+        T::BackgroundColor
+        | T::BackgroundImage
+        | T::BackgroundPosition
+        | T::BackgroundPositionX
+        | T::BackgroundPositionY
+        | T::BackgroundRepeat
+        | T::BackgroundSize
+        | T::BackgroundAttachment
+        | T::BackgroundOrigin
+        | T::BackgroundClip
+        | T::Background => HandlerKind::Background,
+
+        T::BorderTopColor
+        | T::BorderBottomColor
+        | T::BorderLeftColor
+        | T::BorderRightColor
+        | T::BorderBlockStartColor
+        | T::BorderBlockEndColor
+        | T::BorderInlineStartColor
+        | T::BorderInlineEndColor
+        | T::BorderTopWidth
+        | T::BorderBottomWidth
+        | T::BorderLeftWidth
+        | T::BorderRightWidth
+        | T::BorderBlockStartWidth
+        | T::BorderBlockEndWidth
+        | T::BorderInlineStartWidth
+        | T::BorderInlineEndWidth
+        | T::BorderTopStyle
+        | T::BorderBottomStyle
+        | T::BorderLeftStyle
+        | T::BorderRightStyle
+        | T::BorderBlockStartStyle
+        | T::BorderBlockEndStyle
+        | T::BorderInlineStartStyle
+        | T::BorderInlineEndStyle
+        | T::BorderTop
+        | T::BorderBottom
+        | T::BorderLeft
+        | T::BorderRight
+        | T::BorderBlockStart
+        | T::BorderBlockEnd
+        | T::BorderInlineStart
+        | T::BorderInlineEnd
+        | T::BorderBlockColor
+        | T::BorderBlockWidth
+        | T::BorderBlockStyle
+        | T::BorderInlineColor
+        | T::BorderInlineWidth
+        | T::BorderInlineStyle
+        | T::BorderBlock
+        | T::BorderInline
+        | T::BorderWidth
+        | T::BorderStyle
+        | T::BorderColor
+        | T::Border
+        | T::BorderTopLeftRadius
+        | T::BorderTopRightRadius
+        | T::BorderBottomRightRadius
+        | T::BorderBottomLeftRadius
+        | T::BorderStartStartRadius
+        | T::BorderStartEndRadius
+        | T::BorderEndEndRadius
+        | T::BorderEndStartRadius
+        | T::BorderRadius
+        | T::BorderImageSource
+        | T::BorderImageSlice
+        | T::BorderImageWidth
+        | T::BorderImageOutset
+        | T::BorderImageRepeat
+        | T::BorderImage => HandlerKind::Border,
+
+        T::FlexDirection
+        | T::BoxOrient
+        | T::BoxDirection
+        | T::FlexWrap
+        | T::BoxLines
+        | T::FlexFlow
+        | T::FlexGrow
+        | T::BoxFlex
+        | T::FlexPositive
+        | T::FlexShrink
+        | T::FlexNegative
+        | T::FlexBasis
+        | T::FlexPreferredSize
+        | T::Flex
+        | T::Order
+        | T::BoxOrdinalGroup
+        | T::FlexOrder => HandlerKind::Flex,
+
+        T::AlignContent
+        | T::FlexLinePack
+        | T::JustifyContent
+        | T::BoxPack
+        | T::FlexPack
+        | T::PlaceContent
+        | T::AlignSelf
+        | T::FlexItemAlign
+        | T::JustifySelf
+        | T::PlaceSelf
+        | T::AlignItems
+        | T::BoxAlign
+        | T::FlexAlign
+        | T::JustifyItems
+        | T::PlaceItems
+        | T::RowGap
+        | T::ColumnGap
+        | T::Gap => HandlerKind::Align,
+
+        T::Width
+        | T::Height
+        | T::MinWidth
+        | T::MinHeight
+        | T::MaxWidth
+        | T::MaxHeight
+        | T::BlockSize
+        | T::InlineSize
+        | T::MinBlockSize
+        | T::MinInlineSize
+        | T::MaxBlockSize
+        | T::MaxInlineSize => HandlerKind::Size,
+
+        T::MarginTop
+        | T::MarginBottom
+        | T::MarginLeft
+        | T::MarginRight
+        | T::MarginBlockStart
+        | T::MarginBlockEnd
+        | T::MarginInlineStart
+        | T::MarginInlineEnd
+        | T::Margin
+        | T::MarginBlock
+        | T::MarginInline => HandlerKind::Margin,
+
+        T::PaddingTop
+        | T::PaddingBottom
+        | T::PaddingLeft
+        | T::PaddingRight
+        | T::PaddingBlockStart
+        | T::PaddingBlockEnd
+        | T::PaddingInlineStart
+        | T::PaddingInlineEnd
+        | T::Padding
+        | T::PaddingBlock
+        | T::PaddingInline => HandlerKind::Padding,
+
+        T::ScrollMarginTop
+        | T::ScrollMarginBottom
+        | T::ScrollMarginLeft
+        | T::ScrollMarginRight
+        | T::ScrollMarginBlockStart
+        | T::ScrollMarginBlockEnd
+        | T::ScrollMarginInlineStart
+        | T::ScrollMarginInlineEnd
+        | T::ScrollMargin
+        | T::ScrollMarginBlock
+        | T::ScrollMarginInline => HandlerKind::ScrollMargin,
+
+        T::TransitionProperty
+        | T::TransitionDuration
+        | T::TransitionDelay
+        | T::TransitionTimingFunction
+        | T::Transition => HandlerKind::Transition,
+
+        T::FontFamily
+        | T::FontSize
+        | T::FontStyle
+        | T::FontWeight
+        | T::FontStretch
+        | T::FontVariantCaps
+        | T::LineHeight
+        | T::Font => HandlerKind::Font,
+
+        T::Top
+        | T::Bottom
+        | T::Left
+        | T::Right
+        | T::InsetBlockStart
+        | T::InsetBlockEnd
+        | T::InsetInlineStart
+        | T::InsetInlineEnd
+        | T::Inset
+        | T::InsetBlock
+        | T::InsetInline => HandlerKind::Inset,
+
+        T::Transform | T::Translate | T::Rotate | T::Scale => HandlerKind::Transform,
+
+        T::BoxShadow => HandlerKind::BoxShadow,
+
+        T::ColorScheme => HandlerKind::ColorScheme,
+
+        T::Color | T::TextShadow => HandlerKind::Fallback,
+
+        _ => HandlerKind::None,
+    }
 }
 
 impl<'bump> DeclarationHandler<'bump> {
@@ -396,21 +632,57 @@ impl<'bump> DeclarationHandler<'bump> {
             self.decls.push(css::Property::Direction(direction));
         }
 
-        self.background.finalize(&mut self.decls, context);
-        self.border.finalize(&mut self.decls, context);
-        self.flex.finalize(&mut self.decls, context);
-        self.align.finalize(&mut self.decls, context);
-        self.size.finalize(&mut self.decls, context);
-        self.margin.finalize(&mut self.decls, context);
-        self.padding.finalize(&mut self.decls, context);
-        self.scroll_margin.finalize(&mut self.decls, context);
-        self.transition.finalize(&mut self.decls, context);
-        self.font.finalize(&mut self.decls, context);
-        self.inset.finalize(&mut self.decls, context);
-        self.transform.finalize(&mut self.decls, context);
-        self.box_shadow.finalize(&mut self.decls, context);
-        self.color_scheme.finalize(&mut self.decls, context);
-        self.fallback.finalize(&mut self.decls, context);
+        let dirty = self.dirty_handlers;
+        if dirty == 0 {
+            return;
+        }
+        self.dirty_handlers = 0;
+
+        if (dirty & (1 << HandlerKind::Background as u8)) != 0 {
+            self.background.finalize(&mut self.decls, context);
+        }
+        if (dirty & (1 << HandlerKind::Border as u8)) != 0 {
+            self.border.finalize(&mut self.decls, context);
+        }
+        if (dirty & (1 << HandlerKind::Flex as u8)) != 0 {
+            self.flex.finalize(&mut self.decls, context);
+        }
+        if (dirty & (1 << HandlerKind::Align as u8)) != 0 {
+            self.align.finalize(&mut self.decls, context);
+        }
+        if (dirty & (1 << HandlerKind::Size as u8)) != 0 {
+            self.size.finalize(&mut self.decls, context);
+        }
+        if (dirty & (1 << HandlerKind::Margin as u8)) != 0 {
+            self.margin.finalize(&mut self.decls, context);
+        }
+        if (dirty & (1 << HandlerKind::Padding as u8)) != 0 {
+            self.padding.finalize(&mut self.decls, context);
+        }
+        if (dirty & (1 << HandlerKind::ScrollMargin as u8)) != 0 {
+            self.scroll_margin.finalize(&mut self.decls, context);
+        }
+        if (dirty & (1 << HandlerKind::Transition as u8)) != 0 {
+            self.transition.finalize(&mut self.decls, context);
+        }
+        if (dirty & (1 << HandlerKind::Font as u8)) != 0 {
+            self.font.finalize(&mut self.decls, context);
+        }
+        if (dirty & (1 << HandlerKind::Inset as u8)) != 0 {
+            self.inset.finalize(&mut self.decls, context);
+        }
+        if (dirty & (1 << HandlerKind::Transform as u8)) != 0 {
+            self.transform.finalize(&mut self.decls, context);
+        }
+        if (dirty & (1 << HandlerKind::BoxShadow as u8)) != 0 {
+            self.box_shadow.finalize(&mut self.decls, context);
+        }
+        if (dirty & (1 << HandlerKind::ColorScheme as u8)) != 0 {
+            self.color_scheme.finalize(&mut self.decls, context);
+        }
+        if (dirty & (1 << HandlerKind::Fallback as u8)) != 0 {
+            self.fallback.finalize(&mut self.decls, context);
+        }
     }
 
     pub(crate) fn handle_property(
@@ -418,51 +690,70 @@ impl<'bump> DeclarationHandler<'bump> {
         property: &css::Property<'bump>,
         context: &mut css::PropertyHandlerContext<'_, 'bump>,
     ) -> bool {
-        // return this.background.handleProperty(property, &this.decls, context);
-        self.background
-            .handle_property(property, &mut self.decls, context)
-            || self
+        let kind = match property {
+            css::Property::Custom(_) => {
+                // Only `FontHandler` inspects `Property::Custom`, and only while holding a `font` shorthand.
+                if (self.dirty_handlers & (1 << HandlerKind::Font as u8)) != 0 {
+                    return self.font.handle_property(property, &mut self.decls, context);
+                }
+                return false;
+            }
+            css::Property::Unparsed(u) => handler_for_tag(u.property_id.tag()),
+            _ => handler_for_tag(property.variant_tag()),
+        };
+
+        let handled = match kind {
+            HandlerKind::None => return false,
+            HandlerKind::Background => self
+                .background
+                .handle_property(property, &mut self.decls, context),
+            HandlerKind::Border => self
                 .border
-                .handle_property(property, &mut self.decls, context)
-            || self
+                .handle_property(property, &mut self.decls, context),
+            HandlerKind::Flex => self
                 .flex
-                .handle_property(property, &mut self.decls, context)
-            || self
+                .handle_property(property, &mut self.decls, context),
+            HandlerKind::Align => self
                 .align
-                .handle_property(property, &mut self.decls, context)
-            || self
+                .handle_property(property, &mut self.decls, context),
+            HandlerKind::Size => self
                 .size
-                .handle_property(property, &mut self.decls, context)
-            || self
+                .handle_property(property, &mut self.decls, context),
+            HandlerKind::Margin => self
                 .margin
-                .handle_property(property, &mut self.decls, context)
-            || self
+                .handle_property(property, &mut self.decls, context),
+            HandlerKind::Padding => self
                 .padding
-                .handle_property(property, &mut self.decls, context)
-            || self
+                .handle_property(property, &mut self.decls, context),
+            HandlerKind::ScrollMargin => self
                 .scroll_margin
-                .handle_property(property, &mut self.decls, context)
-            || self
+                .handle_property(property, &mut self.decls, context),
+            HandlerKind::Transition => self
                 .transition
-                .handle_property(property, &mut self.decls, context)
-            || self
+                .handle_property(property, &mut self.decls, context),
+            HandlerKind::Font => self
                 .font
-                .handle_property(property, &mut self.decls, context)
-            || self
+                .handle_property(property, &mut self.decls, context),
+            HandlerKind::Inset => self
                 .inset
-                .handle_property(property, &mut self.decls, context)
-            || self
+                .handle_property(property, &mut self.decls, context),
+            HandlerKind::Transform => self
                 .transform
-                .handle_property(property, &mut self.decls, context)
-            || self
+                .handle_property(property, &mut self.decls, context),
+            HandlerKind::BoxShadow => self
                 .box_shadow
-                .handle_property(property, &mut self.decls, context)
-            || self
+                .handle_property(property, &mut self.decls, context),
+            HandlerKind::ColorScheme => self
                 .color_scheme
-                .handle_property(property, &mut self.decls, context)
-            || self
+                .handle_property(property, &mut self.decls, context),
+            HandlerKind::Fallback => self
                 .fallback
-                .handle_property(property, &mut self.decls, context)
+                .handle_property(property, &mut self.decls, context),
+        };
+        if handled {
+            self.dirty_handlers |= 1u16 << (kind as u8);
+        }
+        handled
     }
 
     pub(crate) fn new(bump: &'bump Bump) -> Self {
@@ -484,6 +775,7 @@ impl<'bump> DeclarationHandler<'bump> {
             fallback: Default::default(),
             direction: None,
             decls: DeclarationList::new_in(bump),
+            dirty_handlers: 0,
         }
     }
 }
