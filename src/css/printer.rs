@@ -14,7 +14,7 @@ use crate::values as css_values;
 use crate::{Location, PrintErr, PrintResult};
 use css_values::ident::{DashedIdent, IdentOrRef};
 
-// Byte-oriented writer (writeAll/writeByte/print equivalents).
+// `Printer` implements `bun_io::Write` so `serializer::serialize_*` can write through it.
 use bun_io::Write;
 
 /// Options that control how CSS is serialized to a string.
@@ -126,7 +126,7 @@ impl<'a> ImportInfo<'a> {
 /// `Printer` also includes helper functions that assist with writing output
 /// that respects options such as `minify`, and `css_modules`.
 pub struct Printer<'a> {
-    pub dest: &'a mut dyn Write,
+    pub dest: &'a mut Vec<u8>,
     /// Set this to collect what a source map needs.
     pub mappings: Option<&'a mut Vec<Mapping>>,
     legal_comments: LegalComments,
@@ -204,24 +204,17 @@ impl<'a> Printer<'a> {
         symbols.get_const(final_ref).unwrap().original_name
     }
 
-    // The `Write` trait exposes `written_len()` directly
-    // (Vec<u8> / MutableString / counting sinks override it, others panic).
-    #[inline]
-    fn get_written_amt(writer: &dyn Write) -> usize {
-        writer.written_len()
-    }
-
     /// Total number of bytes written to the destination so far. Used to measure
     /// how much output a duplicate vendor-prefix pass emits (see
     /// `prefix_expansion_bytes`).
     #[inline]
     pub fn bytes_written(&self) -> usize {
-        Self::get_written_amt(self.dest)
+        self.dest.len()
     }
 
     pub(crate) fn add_mapping(&mut self, loc: Location) {
         if let Some(mappings) = &mut self.mappings {
-            let generated_offset = Self::get_written_amt(self.dest);
+            let generated_offset = self.dest.len();
             // A rule with only nested rules can print nothing of its own.
             mappings.pop_if(|last| last.generated_offset == generated_offset);
             mappings.push(Mapping {
@@ -260,7 +253,7 @@ impl<'a> Printer<'a> {
     pub fn new(
         arena: &'a Bump,
         scratchbuf: BumpVec<'a, u8>,
-        dest: &'a mut dyn Write,
+        dest: &'a mut Vec<u8>,
         options: &PrinterOptions<'a>,
         import_info: Option<ImportInfo<'a>>,
         local_names: Option<&'a css::LocalsResultsMap>,
@@ -450,31 +443,29 @@ impl<'a> Printer<'a> {
     ///
     /// NOTE: Is is assumed that the string does not contain any newline characters.
     /// If such a string is written, it will break source maps.
+    #[inline]
     pub(crate) fn write_str(&mut self, s: impl AsRef<[u8]>) -> PrintResult<()> {
         let s = s.as_ref();
         #[cfg(debug_assertions)]
         {
             debug_assert!(!strings::contains_char(s, b'\n'));
         }
-        self.col += u32::try_from(s.len()).expect("int cast");
-        if self.dest.write_all(s).is_err() {
-            return Err(self.add_fmt_error());
-        }
+        self.col = self.col.wrapping_add(s.len() as u32);
+        self.dest.extend_from_slice(s);
         Ok(())
     }
 
     /// `write_str(&self.scratchbuf[range])` with the field borrows split so
     /// callers can fill `scratchbuf` and flush it through the same `&mut self`.
+    #[inline]
     pub(crate) fn write_scratchbuf(&mut self, range: core::ops::Range<usize>) -> PrintResult<()> {
         let s = &self.scratchbuf[range];
         #[cfg(debug_assertions)]
         {
             debug_assert!(!strings::contains_char(s, b'\n'));
         }
-        self.col += u32::try_from(s.len()).expect("int cast");
-        if self.dest.write_all(s).is_err() {
-            return Err(self.add_fmt_error());
-        }
+        self.col = self.col.wrapping_add(s.len() as u32);
+        self.dest.extend_from_slice(s);
         Ok(())
     }
 
@@ -489,14 +480,12 @@ impl<'a> Printer<'a> {
         // (matching `write_char` applied byte-by-byte) so source maps stay correct.
         if let Some(last_newline) = strings::last_index_of_char(s, b'\n') {
             let new_lines = strings::count_char(s, b'\n');
-            self.line += u32::try_from(new_lines).expect("int cast");
-            self.col = u32::try_from(s.len() - last_newline - 1).expect("int cast");
+            self.line = self.line.wrapping_add(new_lines as u32);
+            self.col = (s.len() - last_newline - 1) as u32;
         } else {
-            self.col += u32::try_from(s.len()).expect("int cast");
+            self.col = self.col.wrapping_add(s.len() as u32);
         }
-        if self.dest.write_all(s).is_err() {
-            return Err(self.add_fmt_error());
-        }
+        self.dest.extend_from_slice(s);
         Ok(())
     }
 
@@ -505,13 +494,12 @@ impl<'a> Printer<'a> {
     /// NOTE: Is is assumed that the formatted string does not contain any newline characters.
     /// If such a string is written, it will break source maps.
     pub(crate) fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> PrintResult<()> {
-        // assuming the writer comes from an ArrayList
-        let start: usize = Self::get_written_amt(self.dest);
-        if self.dest.write_fmt(args).is_err() {
+        let start: usize = self.dest.len();
+        if Write::write_fmt(self.dest, args).is_err() {
             return Err(self.add_fmt_error());
         }
-        let written = Self::get_written_amt(self.dest) - start;
-        self.col += u32::try_from(written).expect("int cast");
+        let written = self.dest.len() - start;
+        self.col = self.col.wrapping_add(written as u32);
         Ok(())
     }
 
@@ -647,6 +635,7 @@ impl<'a> Printer<'a> {
     }
 
     /// Write a single character to the underlying destination.
+    #[inline]
     pub(crate) fn write_char(&mut self, char_: u8) -> PrintResult<()> {
         if char_ == b'\n' {
             self.line += 1;
@@ -654,14 +643,13 @@ impl<'a> Printer<'a> {
         } else {
             self.col += 1;
         }
-        if self.dest.write_byte(char_).is_err() {
-            return Err(self.add_fmt_error());
-        }
+        self.dest.push(char_);
         Ok(())
     }
 
     /// Writes a newline character followed by indentation.
     /// If the `minify` option is enabled, then nothing is printed.
+    #[inline]
     pub(crate) fn newline(&mut self) -> PrintResult<()> {
         if self.minify {
             return self.print_newline_past(self.line_limit);
@@ -671,6 +659,7 @@ impl<'a> Printer<'a> {
         self.write_indent()
     }
 
+    #[inline]
     fn print_newline_past(&mut self, limit: u32) -> PrintResult<()> {
         if self.minify && self.line_limit > 0 && self.col >= limit {
             self.write_char(b'\n')?;
@@ -680,6 +669,7 @@ impl<'a> Printer<'a> {
 
     /// Writes a delimiter character, followed by whitespace (depending on the `minify` option).
     /// If `ws_before` is true, then whitespace is also written before the delimiter.
+    #[inline]
     pub(crate) fn delim(&mut self, delim_: u8, ws_before: bool) -> PrintResult<()> {
         if ws_before {
             self.whitespace()?;
@@ -695,6 +685,7 @@ impl<'a> Printer<'a> {
     ///
     /// Use `write_char` instead if you wish to force a space character to be written,
     /// regardless of the `minify` option.
+    #[inline]
     pub(crate) fn whitespace(&mut self) -> PrintResult<()> {
         if self.minify {
             return Ok(());
@@ -782,26 +773,23 @@ impl<'a> Printer<'a> {
     }
 
     /// Increases the current indent level.
+    #[inline]
     pub(crate) fn indent(&mut self) {
         self.indent_amt = self.indent_amt.saturating_add(2);
     }
 
     /// Decreases the current indent level.
+    #[inline]
     pub(crate) fn dedent(&mut self) {
         self.indent_amt = self.indent_amt.saturating_sub(2);
     }
 
+    #[inline]
     fn write_indent(&mut self) -> PrintResult<()> {
         debug_assert!(!self.minify);
         if self.indent_amt > 0 {
-            // try this.writeStr(this.getIndent(this.ident));
-            if self
-                .dest
-                .splat_byte_all(b' ', self.indent_amt as usize)
-                .is_err()
-            {
-                return Err(self.add_fmt_error());
-            }
+            self.dest
+                .resize(self.dest.len() + self.indent_amt as usize, b' ');
         }
         Ok(())
     }
