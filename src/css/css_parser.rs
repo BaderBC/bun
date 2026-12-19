@@ -2519,10 +2519,9 @@ mod stylesheet_impl {
             local_names: Option<&'a LocalsResultsMap>,
             symbols: &'a bun_ast::symbol::Map<'a>,
         ) -> PrintResult<ToCssResult> {
-            // TODO: this is not necessary
-            // Make sure we always have capacity > 0: https://github.com/napi-rs/napi-rs/issues/1124.
-            // PERF: this always heap-allocates — profile if hot.
-            let mut dest: Vec<u8> = Vec::with_capacity(1);
+            // Pre-size output buffer from rule count to avoid repeated doubling reallocations.
+            // Capacity is always > 0 (also satisfies https://github.com/napi-rs/napi-rs/issues/1124).
+            let mut dest: Vec<u8> = Vec::with_capacity(self.rules.v.len().saturating_mul(64).max(128));
             let mut mappings = Vec::new();
             let mut printer = Printer::new(
                 arena,
